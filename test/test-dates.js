@@ -323,4 +323,73 @@ assert.strictEqual(testEmojiParticle[0].x, -30, "Emoji drifting past right edge 
 assert.strictEqual(testEmojiParticle[0].y, 102, "Emoji advances downward by vy * step");
 console.log("  ✓ Snow emojis/symbols, dot-only/emoji-only modes, intensity scaling, and wind wrapping verified\n");
 
+// 14. Snow performance optimizations
+console.log("14. Testing Snow Performance Optimizations");
+assert.strictEqual(registeredModule.defaults.maxFps, null, "maxFps defaults to null (native refresh rate)");
+
+// Quantized snowflake radii (0.5px steps) and alpha levels (1/10 steps)
+const snowAlphaSet = new Set();
+const snowRadiusSet = new Set();
+for (const p of defaultSnowInst.particles) {
+  snowAlphaSet.add(p.alpha);
+  snowRadiusSet.add(p.radius);
+  assert.strictEqual(Math.round(p.radius * 2), p.radius * 2, `Snowflake radius quantized to 0.5px (got ${p.radius})`);
+  assert(Math.abs(Math.round(p.alpha * 10) - p.alpha * 10) < 1e-9, `Snowflake alpha quantized to 0.1 steps (got ${p.alpha})`);
+}
+assert(snowAlphaSet.size <= 6, `Snowflake alpha uses at most 6 opacity levels (got ${snowAlphaSet.size})`);
+assert(snowRadiusSet.size <= 7, `Default snowflake radii use at most 7 sprite sizes (got ${snowRadiusSet.size})`);
+
+// Quantized snow emoji sizes (4px buckets for 14..28 -> at most 5 distinct sizes)
+const largeSnowEmojiInst = createInstance({
+  snow: {
+    emojis: ["❄️"],
+    emojiCount: 80,
+    emojiSizeMin: 14,
+    emojiSizeMax: 28
+  }
+});
+largeSnowEmojiInst.intensityScale = 1.0;
+largeSnowEmojiInst.initSnow(1920, 1080);
+const snowEmojiSizes = new Set(largeSnowEmojiInst.secondaryParticles.map((p) => p.size));
+assert(snowEmojiSizes.size <= 5, `Snow emoji sizes bucketed to <= 5 cached sizes (got ${snowEmojiSizes.size})`);
+for (const sz of snowEmojiSizes) {
+  assert(sz >= 14 && sz <= 28, `Bucketed snow emoji size stays within 14..28 (got ${sz})`);
+}
+
+// Sprite-based renderSnowLayer updates position, wraps, and minimizes globalAlpha switches
+let drawCalls = 0;
+let alphaChanges = 0;
+let lastAlpha = 1;
+const snowMockCtx = {
+  _alpha: 1,
+  get globalAlpha() { return this._alpha; },
+  set globalAlpha(v) {
+    if (v !== lastAlpha) {
+      alphaChanges++;
+      lastAlpha = v;
+    }
+    this._alpha = v;
+  },
+  drawImage: function () { drawCalls++; }
+};
+const fakeSprite = { canvas: {}, half: 3 };
+const snowTestParticles = [
+  { x: 100, y: 100, radius: 2, sprite: fakeSprite, speedY: 1.5, sway: 0, swaySpeed: 0, swayWidth: 0, alpha: 0.5 },
+  { x: 200, y: 100, radius: 2, sprite: fakeSprite, speedY: 1.5, sway: 0, swaySpeed: 0, swayWidth: 0, alpha: 0.5 },
+  { x: 1921, y: 1080, radius: 2, sprite: fakeSprite, speedY: 3.0, sway: 0, swaySpeed: 0, swayWidth: 0, alpha: 0.8 }
+];
+defaultSnowInst.renderSnowLayer(snowMockCtx, snowTestParticles, 1920, 1080, 1, 0.5);
+assert.strictEqual(drawCalls, 3, "Each snowflake with a sprite is drawn via drawImage");
+assert.strictEqual(alphaChanges, 3, "Alpha only switches once per bucket (0.5 -> 0.8 -> reset to 1)");
+assert.strictEqual(snowTestParticles[0].x, 100.5, "Snowflake moves horizontally by wind");
+assert.strictEqual(snowTestParticles[0].y, 101.5, "Snowflake moves downward by speedY");
+assert.strictEqual(snowTestParticles[2].y, -2, "Snowflake passing bottom wraps to top");
+
+// Canvas GPU buffer release helper
+const fakeCanvas = { width: 1920, height: 1080 };
+defaultSnowInst.releaseCanvas(fakeCanvas);
+assert.strictEqual(fakeCanvas.width, 0, "releaseCanvas resets width to 0");
+assert.strictEqual(fakeCanvas.height, 0, "releaseCanvas resets height to 0");
+console.log("  ✓ Dot sprite blitting, alpha/size quantization, maxFps default, and canvas cleanup verified\n");
+
 console.log("ALL TESTS PASSED! 🎉");

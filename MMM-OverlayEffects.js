@@ -44,6 +44,9 @@ Module.register("MMM-OverlayEffects", {
     // Particle density / intensity: "low" (0.55x), "medium" (1.0x), "high" (1.6x)
     intensity: "medium",
 
+    // Optional frame rate cap (e.g. 30 for Raspberry Pi); null uses the display refresh rate
+    maxFps: null,
+
     // Enable or disable individual effects
     enabledEffects: {
       spiderwebs: true,
@@ -199,9 +202,11 @@ Module.register("MMM-OverlayEffects", {
     this.override = null; // { effect } set by notifications; survives date checks
     this.overrideTimer = null;
     this.suspended = false;
+    this.hiddenByPage = typeof document !== "undefined" && !!document.hidden;
     this.animationRunning = false;
     this.rafId = null;
     this.lastFrameTime = null;
+    this.resizeTimer = null;
     this.canvas = null;
     this.ctx = null;
     this.lightsCanvas = null;
@@ -214,6 +219,7 @@ Module.register("MMM-OverlayEffects", {
     this.rockets = [];
     this.sparks = [];
     this.sparkPool = [];
+    this.dotSprites = {};
     this.emojiSprites = {};
 
     this.intensityScale = 1.0;
@@ -233,18 +239,38 @@ Module.register("MMM-OverlayEffects", {
     this.scheduleMidnightCheck();
 
     this.onResize = function () {
-      if (self.canvas) {
-        self.canvas.width = window.innerWidth;
-        self.canvas.height = window.innerHeight;
-      }
-      if (self.lightsCanvas) {
-        self.lightsCanvas.width = window.innerWidth;
-        self.lightsCanvas.height = window.innerHeight;
-        // Resizing clears the canvas and the strands depend on the screen size
-        if (self.lights) self.initLights();
-      }
+      clearTimeout(self.resizeTimer);
+      self.resizeTimer = setTimeout(function () {
+        self.resizeTimer = null;
+        if (self.canvas) {
+          self.canvas.width = window.innerWidth;
+          self.canvas.height = window.innerHeight;
+        }
+        if (self.lightsCanvas) {
+          self.lightsCanvas.width = window.innerWidth;
+          self.lightsCanvas.height = window.innerHeight;
+          // Resizing clears the canvas and the strands depend on the screen size
+          if (self.lights) self.initLights();
+        }
+      }, 150);
     };
     window.addEventListener("resize", this.onResize);
+
+    this.onVisibilityChange = function () {
+      self.hiddenByPage = !!document.hidden;
+      if (self.hiddenByPage) {
+        self.stopAnimation();
+      } else if (!self.suspended && self.currentEffect && self.currentEffect !== "mirrored") {
+        if (self.currentEffect === "spiderwebs") {
+          self.scheduleCrawl(true);
+        } else {
+          self.startCanvasAnimation();
+        }
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.onVisibilityChange);
+    }
   },
 
   // MagicMirror merges user config with defaults only one level deep, so a
@@ -279,6 +305,8 @@ Module.register("MMM-OverlayEffects", {
     this.suspended = false;
     if (this.currentEffect === "mirrored") {
       this.setMirrored(true);
+    } else if (this.hiddenByPage) {
+      return;
     } else if (this.currentEffect === "spiderwebs") {
       this.scheduleCrawl(true);
     } else if (this.currentEffect && this.currentEffect !== "spiderwebs") {
@@ -286,14 +314,29 @@ Module.register("MMM-OverlayEffects", {
     }
   },
 
+  releaseCanvas: function (canvas) {
+    if (!canvas) return;
+    canvas.width = 0;
+    canvas.height = 0;
+  },
+
   // Stops all timers and listeners (used by the standalone preview)
   destroy: function () {
     this.stopAnimation();
+    this.releaseCanvas(this.canvas);
+    this.releaseCanvas(this.lightsCanvas);
+    this.canvas = null;
+    this.ctx = null;
+    this.lightsCanvas = null;
     this.setMirrored(false);
     clearInterval(this.checkTimer);
     clearTimeout(this.midnightTimer);
     clearTimeout(this.overrideTimer);
+    clearTimeout(this.resizeTimer);
     window.removeEventListener("resize", this.onResize);
+    if (typeof document !== "undefined" && this.onVisibilityChange) {
+      document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    }
   },
 
   scheduleMidnightCheck: function () {
@@ -448,8 +491,10 @@ Module.register("MMM-OverlayEffects", {
     const wrapper = document.createElement("div");
     wrapper.className = "mmm-overlay-root mmm-overlay-fade-in";
 
-    // Clean up previous animations
+    // Clean up previous animations and release old GPU canvas buffers
     this.stopAnimation();
+    this.releaseCanvas(this.canvas);
+    this.releaseCanvas(this.lightsCanvas);
     this.canvas = null;
     this.ctx = null;
     this.lightsCanvas = null;
@@ -462,7 +507,7 @@ Module.register("MMM-OverlayEffects", {
 
     if (this.currentEffect === "spiderwebs") {
       this.buildSpiderWebsDom(wrapper);
-      if (!this.suspended) {
+      if (!this.suspended && !this.hiddenByPage) {
         this.scheduleCrawl(true);
       }
     } else {
@@ -484,7 +529,7 @@ Module.register("MMM-OverlayEffects", {
       wrapper.appendChild(this.canvas);
 
       // First frame is drawn on the next animation frame, after DOM insertion
-      if (!this.suspended) {
+      if (!this.suspended && !this.hiddenByPage) {
         this.startCanvasAnimation();
       }
     }
@@ -790,6 +835,7 @@ Module.register("MMM-OverlayEffects", {
     this.rockets = [];
     this.sparks = [];
     this.sparkPool = [];
+    this.dotSprites = {};
     this.emojiSprites = {};
   },
 
@@ -821,13 +867,20 @@ Module.register("MMM-OverlayEffects", {
     });
   },
 
-  // Calls onFrame(step) every animation frame until stopAnimation()
+  // Calls onFrame(step) every animation frame (or at maxFps) until stopAnimation()
   startRenderLoop: function (onFrame) {
     this.animationRunning = true;
     this.lastFrameTime = null;
+    const maxFps = this.config.maxFps;
+    const minFrameMs = maxFps && maxFps > 0 ? 1000 / maxFps : 0;
     const self = this;
     function renderLoop(now) {
       if (!self.animationRunning) return;
+      // 0.92 tolerance avoids skipping an extra vsync due to minor frame jitter
+      if (minFrameMs > 0 && self.lastFrameTime !== null && now - self.lastFrameTime < minFrameMs * 0.92) {
+        self.rafId = requestAnimationFrame(renderLoop);
+        return;
+      }
       // Frame step in units of 60 fps frames
       let step = 1;
       if (self.lastFrameTime !== null) {
@@ -922,17 +975,30 @@ Module.register("MMM-OverlayEffects", {
   },
 
   // --- SNOW ---
+  getSnowDotSprite: function (radius) {
+    if (typeof document === "undefined") return null;
+    const key = String(radius);
+    if (!this.dotSprites) this.dotSprites = {};
+    if (!this.dotSprites[key]) {
+      this.dotSprites[key] = this.createDotSprite(radius, "#FFFFFF");
+    }
+    return this.dotSprites[key];
+  },
+
   createSnowflake: function (w, h, radius, speedY, swayWidth, alpha) {
+    // Quantize radius to 0.5px steps so flakes share a handful of cached dot sprites
+    const quantizedRadius = Math.max(0.5, Math.round(radius * 2) / 2);
     return {
       x: Math.random() * w,
       y: Math.random() * h,
-      radius: radius,
+      radius: quantizedRadius,
+      sprite: this.getSnowDotSprite(quantizedRadius),
       speedY: speedY,
       sway: Math.random() * OVERLAY_TAU,
       swaySpeed: Math.random() * 0.02 + 0.01,
       swayWidth: swayWidth,
-      // Quantized to 1/40 steps (invisible) so flakes can share fill calls
-      alpha: Math.round(alpha * 40) / 40
+      // Quantized to 1/10 steps (6 opacity levels) to minimize globalAlpha switches
+      alpha: Math.round(alpha * 10) / 10
     };
   },
 
@@ -1116,8 +1182,12 @@ Module.register("MMM-OverlayEffects", {
     const sizeMax = cfg.sizeMax || 42;
     const color = cfg.emojiColor || cfg.color || "#FFFFFF";
 
-    // Whole pixel font sizes so each sprite renders crisply at 1:1
-    const size = Math.round(this.randomRange(sizeMin, sizeMax));
+    // Quantize font sizes into coarse whole-pixel buckets so sprites are reused
+    // across particles (fewer offscreen canvases in GPU memory, crisp 1:1 blits)
+    const span = Math.max(0, sizeMax - sizeMin);
+    const sizeStep = span >= 12 ? 4 : span >= 6 ? 2 : 1;
+    const rawSize = this.randomRange(sizeMin, sizeMax);
+    const size = Math.max(1, Math.min(sizeMax, Math.round(sizeMin + Math.round((rawSize - sizeMin) / sizeStep) * sizeStep)));
     const speed = this.randomRange(speedMin, speedMax);
     const emoji = emojis[Math.floor(Math.random() * emojis.length)];
 
@@ -1292,7 +1362,10 @@ Module.register("MMM-OverlayEffects", {
     for (let i = 0; i < layout.bulbs.length; i++) {
       const b = layout.bulbs[i];
       if (!sprites[b.color]) {
-        sprites[b.color] = { lit: this.createBulbSprite(b.color, s, true), dim: this.createBulbSprite(b.color, s, false) };
+        sprites[b.color] = {
+          lit: this.createBulbSprite(b.color, s, true),
+          dim: cfg.twinkle ? this.createBulbSprite(b.color, s, false) : null
+        };
       }
       b.sprite = sprites[b.color].lit;
     }
@@ -1377,10 +1450,9 @@ Module.register("MMM-OverlayEffects", {
     ctx.globalAlpha = 1;
   },
 
-  // Particles are pre-sorted by alpha, so all flakes sharing an alpha are
-  // filled as one path instead of one fill call per flake
+  // Particles are pre-sorted by alpha and drawn from cached dot sprites to avoid
+  // re-tessellating arc paths every frame and minimize globalAlpha changes
   renderSnowLayer: function (ctx, particles, w, h, step, wind) {
-    ctx.fillStyle = "#FFFFFF";
     let currentAlpha = -1;
     for (let i = 0; i < particles.length; i++) {
       const p = particles[i];
@@ -1395,16 +1467,13 @@ Module.register("MMM-OverlayEffects", {
       if (p.x > w + p.radius) p.x = -p.radius;
       if (p.x < -p.radius) p.x = w + p.radius;
 
+      if (!p.sprite) continue;
       if (p.alpha !== currentAlpha) {
-        if (currentAlpha !== -1) ctx.fill();
         ctx.globalAlpha = p.alpha;
-        ctx.beginPath();
         currentAlpha = p.alpha;
       }
-      ctx.moveTo(p.x + p.radius, p.y);
-      ctx.arc(p.x, p.y, p.radius, 0, OVERLAY_TAU);
+      ctx.drawImage(p.sprite.canvas, p.x - p.sprite.half, p.y - p.sprite.half);
     }
-    if (currentAlpha !== -1) ctx.fill();
     ctx.globalAlpha = 1;
   },
 
