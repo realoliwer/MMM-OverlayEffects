@@ -390,6 +390,36 @@ const fakeCanvas = { width: 1920, height: 1080 };
 defaultSnowInst.releaseCanvas(fakeCanvas);
 assert.strictEqual(fakeCanvas.width, 0, "releaseCanvas resets width to 0");
 assert.strictEqual(fakeCanvas.height, 0, "releaseCanvas resets height to 0");
-console.log("  ✓ Dot sprite blitting, alpha/size quantization, maxFps default, and canvas cleanup verified\n");
+
+// renderScale clamping, canvas sizing, and scaled draw coordinates
+assert.strictEqual(registeredModule.defaults.renderScale, 1, "renderScale defaults to 1");
+assert.strictEqual(createInstance({ renderScale: 0.5 }).getRenderScale(), 0.5, "renderScale 0.5 accepted");
+assert.strictEqual(createInstance({ renderScale: 0.1 }).getRenderScale(), 0.25, "renderScale clamped at minimum 0.25");
+assert.strictEqual(createInstance({ renderScale: 2 }).getRenderScale(), 1, "renderScale clamped at maximum 1");
+assert.strictEqual(createInstance({ renderScale: 0 }).getRenderScale(), 1, "Invalid renderScale falls back to 1");
+
+const scaledCanvas = { width: 0, height: 0 };
+const scaledInst = createInstance({ renderScale: 0.5 });
+scaledInst.renderScale = scaledInst.getRenderScale();
+scaledInst.sizeCanvas(scaledCanvas, 1080, 1920, scaledInst.renderScale);
+assert.strictEqual(scaledCanvas.width, 540, "Scaled canvas width is half of 1080");
+assert.strictEqual(scaledCanvas.height, 960, "Scaled canvas height is half of 1920");
+
+let lastDrawX = null;
+let lastDrawY = null;
+const scaledMockCtx = {
+  globalAlpha: 1,
+  drawImage: function (img, dx, dy) {
+    if (img) {
+      lastDrawX = dx;
+      lastDrawY = dy;
+    }
+  }
+};
+const scaledFlake = [{ x: 200, y: 400, radius: 2, sprite: { canvas: {}, half: 2 }, speedY: 0, sway: 0, swaySpeed: 0, swayWidth: 0, alpha: 0.8 }];
+scaledInst.renderSnowLayer(scaledMockCtx, scaledFlake, 1080, 1920, 1, 0);
+assert.strictEqual(lastDrawX, 98, "Scaled snow blit x = 200 * 0.5 - 2");
+assert.strictEqual(lastDrawY, 198, "Scaled snow blit y = 400 * 0.5 - 2");
+console.log("  ✓ Dot sprite blitting, alpha/size quantization, maxFps, renderScale, and canvas cleanup verified\n");
 
 console.log("ALL TESTS PASSED! 🎉");

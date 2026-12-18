@@ -109,7 +109,8 @@ An unknown effect name is ignored and logged as a warning in the browser console
 | `forceEffect` | `string \| null` | `null` | Force an effect regardless of date: `"spiderwebs"`, `"snow"`, `"fireworks"`, `"hearts"`, `"confetti"`, `"clovers"`, `"turkeys"`, `"santas"`, `"mirrored"`. Set to `null` for automatic calendar scheduling. |
 | `testDate` | `string \| null` | `null` | Simulate a date formatted as `"YYYY-MM-DD"`. |
 | `intensity` | `string` | `"medium"` | Particle count multiplier: `"low"` (0.55x), `"medium"` (1.0x), `"high"` (1.6x). |
-| `maxFps` | `number \| null` | `null` | Optional frame rate cap (e.g. `30` to cut CPU/GPU usage on Raspberry Pi). `null` uses the display's native refresh rate. |
+| `maxFps` | `number \| null` | `null` | Optional frame rate cap (e.g. `15` or `30` to cut CPU/GPU usage on Raspberry Pi). `null` uses the display's native refresh rate. |
+| `renderScale` | `number` | `1` | Internal canvas resolution scale (`0.25`–`1.0`). Setting `0.5` renders ¼ as many pixels while keeping particle size and motion identical on screen (helpful on Raspberry Pi / rotated Wayland displays). |
 | `checkInterval` | `number` | `600000` | Fallback interval (ms) for re-checking the date. A check also runs automatically just after midnight, so effects switch on time. |
 | `enabledEffects` | `object` | *(all true)* | Turn individual effects on or off, e.g. `{ snow: false }`. Effects you don't list stay enabled. |
 | `customSchedules` | `array` | `[]` | Add custom recurring events or birthdays (see below). |

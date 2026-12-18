@@ -44,8 +44,11 @@ Module.register("MMM-OverlayEffects", {
     // Particle density / intensity: "low" (0.55x), "medium" (1.0x), "high" (1.6x)
     intensity: "medium",
 
-    // Optional frame rate cap (e.g. 30 for Raspberry Pi); null uses the display refresh rate
+    // Optional frame rate cap (e.g. 15 or 30 for Raspberry Pi); null uses the display refresh rate
     maxFps: null,
+
+    // Internal canvas resolution scale (0.25 to 1.0); e.g. 0.5 renders 1/4 of the pixels for Raspberry Pi
+    renderScale: 1,
 
     // Enable or disable individual effects
     enabledEffects: {
@@ -205,8 +208,12 @@ Module.register("MMM-OverlayEffects", {
     this.hiddenByPage = typeof document !== "undefined" && !!document.hidden;
     this.animationRunning = false;
     this.rafId = null;
+    this.frameTimer = null;
     this.lastFrameTime = null;
     this.resizeTimer = null;
+    this.viewportWidth = 0;
+    this.viewportHeight = 0;
+    this.renderScale = this.getRenderScale();
     this.canvas = null;
     this.ctx = null;
     this.lightsCanvas = null;
@@ -242,13 +249,17 @@ Module.register("MMM-OverlayEffects", {
       clearTimeout(self.resizeTimer);
       self.resizeTimer = setTimeout(function () {
         self.resizeTimer = null;
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        const scale = self.getRenderScale();
+        self.viewportWidth = w;
+        self.viewportHeight = h;
+        self.renderScale = scale;
         if (self.canvas) {
-          self.canvas.width = window.innerWidth;
-          self.canvas.height = window.innerHeight;
+          self.sizeCanvas(self.canvas, w, h, scale);
         }
         if (self.lightsCanvas) {
-          self.lightsCanvas.width = window.innerWidth;
-          self.lightsCanvas.height = window.innerHeight;
+          self.sizeCanvas(self.lightsCanvas, w, h, scale);
           // Resizing clears the canvas and the strands depend on the screen size
           if (self.lights) self.initLights();
         }
@@ -312,6 +323,17 @@ Module.register("MMM-OverlayEffects", {
     } else if (this.currentEffect && this.currentEffect !== "spiderwebs") {
       this.startCanvasAnimation();
     }
+  },
+
+  getRenderScale: function () {
+    const raw = Number(this.config.renderScale);
+    if (!raw || raw <= 0 || !isFinite(raw)) return 1;
+    return Math.min(Math.max(raw, 0.25), 1);
+  },
+
+  sizeCanvas: function (canvas, w, h, scale) {
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(h * scale));
   },
 
   releaseCanvas: function (canvas) {
@@ -511,20 +533,25 @@ Module.register("MMM-OverlayEffects", {
         this.scheduleCrawl(true);
       }
     } else {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const scale = this.getRenderScale();
+      this.viewportWidth = w;
+      this.viewportHeight = h;
+      this.renderScale = scale;
+
       // Wire and unlit bulbs sit on their own canvas, drawn once, under the
       // animated canvas
       if (this.showsLights(this.currentEffect)) {
         this.lightsCanvas = document.createElement("canvas");
         this.lightsCanvas.className = "mmm-overlay-canvas";
-        this.lightsCanvas.width = window.innerWidth;
-        this.lightsCanvas.height = window.innerHeight;
+        this.sizeCanvas(this.lightsCanvas, w, h, scale);
         wrapper.appendChild(this.lightsCanvas);
       }
 
       this.canvas = document.createElement("canvas");
       this.canvas.className = "mmm-overlay-canvas";
-      this.canvas.width = window.innerWidth;
-      this.canvas.height = window.innerHeight;
+      this.sizeCanvas(this.canvas, w, h, scale);
       this.ctx = this.canvas.getContext("2d");
       wrapper.appendChild(this.canvas);
 
@@ -826,6 +853,10 @@ Module.register("MMM-OverlayEffects", {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.frameTimer) {
+      clearTimeout(this.frameTimer);
+      this.frameTimer = null;
+    }
     clearTimeout(this.crawlTimer);
     this.crawlTimer = null;
     this.crawler = null;
@@ -843,8 +874,8 @@ Module.register("MMM-OverlayEffects", {
     if (!this.canvas || !this.ctx) return;
     this.stopAnimation();
 
-    const w = this.canvas.width;
-    const h = this.canvas.height;
+    const w = this.viewportWidth || this.canvas.width;
+    const h = this.viewportHeight || this.canvas.height;
 
     if (this.currentEffect === "snow") {
       this.initSnow(w, h);
@@ -874,13 +905,24 @@ Module.register("MMM-OverlayEffects", {
     const maxFps = this.config.maxFps;
     const minFrameMs = maxFps && maxFps > 0 ? 1000 / maxFps : 0;
     const self = this;
-    function renderLoop(now) {
+
+    function scheduleNext(delayMs) {
       if (!self.animationRunning) return;
-      // 0.92 tolerance avoids skipping an extra vsync due to minor frame jitter
-      if (minFrameMs > 0 && self.lastFrameTime !== null && now - self.lastFrameTime < minFrameMs * 0.92) {
+      if (delayMs > 4) {
+        self.frameTimer = setTimeout(function () {
+          self.frameTimer = null;
+          if (self.animationRunning) {
+            self.rafId = requestAnimationFrame(renderLoop);
+          }
+        }, delayMs);
+      } else {
         self.rafId = requestAnimationFrame(renderLoop);
-        return;
       }
+    }
+
+    function renderLoop(now) {
+      self.rafId = null;
+      if (!self.animationRunning) return;
       // Frame step in units of 60 fps frames
       let step = 1;
       if (self.lastFrameTime !== null) {
@@ -889,7 +931,12 @@ Module.register("MMM-OverlayEffects", {
       self.lastFrameTime = now;
       onFrame(step);
       // onFrame may have stopped the loop (e.g. a finished crawl)
-      if (self.animationRunning) {
+      if (!self.animationRunning) return;
+      if (minFrameMs > 0) {
+        // Sleep until just before the next target vsync so Chromium doesn't wake at 60 Hz
+        const elapsed = performance.now() - now;
+        scheduleNext(Math.max(0, minFrameMs - elapsed - 8));
+      } else {
         self.rafId = requestAnimationFrame(renderLoop);
       }
     }
@@ -987,12 +1034,14 @@ Module.register("MMM-OverlayEffects", {
 
   createSnowflake: function (w, h, radius, speedY, swayWidth, alpha) {
     // Quantize radius to 0.5px steps so flakes share a handful of cached dot sprites
+    const scale = this.renderScale || this.getRenderScale();
     const quantizedRadius = Math.max(0.5, Math.round(radius * 2) / 2);
+    const spriteRadius = Math.max(0.5, Math.round(quantizedRadius * scale * 2) / 2);
     return {
       x: Math.random() * w,
       y: Math.random() * h,
       radius: quantizedRadius,
-      sprite: this.getSnowDotSprite(quantizedRadius),
+      sprite: this.getSnowDotSprite(spriteRadius),
       speedY: speedY,
       sway: Math.random() * OVERLAY_TAU,
       swaySpeed: Math.random() * 0.02 + 0.01,
@@ -1056,8 +1105,8 @@ Module.register("MMM-OverlayEffects", {
 
   launchRocket: function () {
     const cfg = this.config.fireworks;
-    const w = this.canvas.width;
-    const h = this.canvas.height;
+    const w = this.viewportWidth || this.canvas.width;
+    const h = this.viewportHeight || this.canvas.height;
     this.rockets.push({
       x: Math.random() * (w * 0.7) + w * 0.15,
       y: h,
@@ -1200,6 +1249,9 @@ Module.register("MMM-OverlayEffects", {
       vy = speed;
     }
 
+    const scale = this.renderScale || this.getRenderScale();
+    const spriteSize = Math.max(1, Math.round(size * scale));
+
     return {
       x: Math.random() * w,
       y: y,
@@ -1207,7 +1259,7 @@ Module.register("MMM-OverlayEffects", {
       size: size,
       emoji: emoji,
       color: color,
-      sprite: this.getEmojiSprite(emoji, size, color),
+      sprite: this.getEmojiSprite(emoji, spriteSize, color),
       direction: direction,
       sway: Math.random() * OVERLAY_TAU,
       swaySpeed: Math.random() * 0.025 + 0.012,
@@ -1353,8 +1405,9 @@ Module.register("MMM-OverlayEffects", {
   initLights: function () {
     const cfg = this.config.lights;
     const lcanvas = this.lightsCanvas;
-    const w = lcanvas.width;
-    const h = lcanvas.height;
+    const scale = this.renderScale || this.getRenderScale();
+    const w = this.viewportWidth || lcanvas.width;
+    const h = this.viewportHeight || lcanvas.height;
     const s = Math.max(cfg.bulbSize || 12, 4);
     const layout = this.layoutLights(w, h, cfg);
 
@@ -1374,7 +1427,8 @@ Module.register("MMM-OverlayEffects", {
     // in which case nothing is drawn per frame at all)
     const lctx = lcanvas.getContext("2d");
     lctx.setTransform(1, 0, 0, 1, 0, 0);
-    lctx.clearRect(0, 0, w, h);
+    lctx.clearRect(0, 0, lcanvas.width, lcanvas.height);
+    lctx.setTransform(scale, 0, 0, scale, 0, 0);
     lctx.strokeStyle = cfg.wireColor || "#2E4A2F";
     lctx.lineWidth = 2;
     lctx.lineCap = "round";
@@ -1388,7 +1442,7 @@ Module.register("MMM-OverlayEffects", {
     for (let i = 0; i < layout.bulbs.length; i++) {
       const b = layout.bulbs[i];
       const sp = cfg.twinkle ? sprites[b.color].dim : b.sprite;
-      lctx.setTransform(b.cos, b.sin, -b.sin, b.cos, b.x, b.y);
+      lctx.setTransform(b.cos * scale, b.sin * scale, -b.sin * scale, b.cos * scale, b.x * scale, b.y * scale);
       lctx.drawImage(sp.canvas, sp.offsetX, sp.offsetY);
     }
     lctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1400,12 +1454,13 @@ Module.register("MMM-OverlayEffects", {
   renderLights: function (ctx, step) {
     const lights = this.lights;
     if (!lights || !lights.twinkle) return;
+    const scale = this.renderScale || 1;
     const bulbs = lights.bulbs;
     for (let i = 0; i < bulbs.length; i++) {
       const b = bulbs[i];
       b.phase += b.speed * step;
       ctx.globalAlpha = 0.3 + 0.35 * (1 + Math.sin(b.phase));
-      ctx.setTransform(b.cos, b.sin, -b.sin, b.cos, b.x, b.y);
+      ctx.setTransform(b.cos * scale, b.sin * scale, -b.sin * scale, b.cos * scale, b.x * scale, b.y * scale);
       ctx.drawImage(b.sprite.canvas, b.sprite.offsetX, b.sprite.offsetY);
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1416,13 +1471,14 @@ Module.register("MMM-OverlayEffects", {
   // ANIMATION FRAME UPDATE & RENDER
   // -------------------------------------------------------------
   updateAndRender: function (step) {
-    const w = this.canvas.width;
-    const h = this.canvas.height;
+    const w = this.viewportWidth || this.canvas.width;
+    const h = this.viewportHeight || this.canvas.height;
+    const scale = this.renderScale || 1;
     const ctx = this.ctx;
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
-    ctx.clearRect(0, 0, w, h);
+    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
 
     if (this.currentEffect === "snow") {
       const wind = this.config.snow.wind || 0;
@@ -1433,6 +1489,7 @@ Module.register("MMM-OverlayEffects", {
       this.renderLights(ctx, step);
     } else if (this.currentEffect === "fireworks") {
       this.scheduleLaunches(step * OVERLAY_FRAME_MS);
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
       this.renderFireworks(ctx, step);
     } else if (this.currentEffect === "confetti") {
       this.renderConfetti(ctx, w, h, step);
@@ -1453,6 +1510,7 @@ Module.register("MMM-OverlayEffects", {
   // Particles are pre-sorted by alpha and drawn from cached dot sprites to avoid
   // re-tessellating arc paths every frame and minimize globalAlpha changes
   renderSnowLayer: function (ctx, particles, w, h, step, wind) {
+    const scale = this.renderScale || 1;
     let currentAlpha = -1;
     for (let i = 0; i < particles.length; i++) {
       const p = particles[i];
@@ -1472,7 +1530,7 @@ Module.register("MMM-OverlayEffects", {
         ctx.globalAlpha = p.alpha;
         currentAlpha = p.alpha;
       }
-      ctx.drawImage(p.sprite.canvas, p.x - p.sprite.half, p.y - p.sprite.half);
+      ctx.drawImage(p.sprite.canvas, p.x * scale - p.sprite.half, p.y * scale - p.sprite.half);
     }
     ctx.globalAlpha = 1;
   },
@@ -1557,6 +1615,7 @@ Module.register("MMM-OverlayEffects", {
   },
 
   renderConfetti: function (ctx, w, h, step) {
+    const scale = this.renderScale || 1;
     let currentColor = null;
     for (let i = 0; i < this.particles.length; i++) {
       const p = this.particles[i];
@@ -1577,11 +1636,11 @@ Module.register("MMM-OverlayEffects", {
         currentColor = p.color;
       }
       // Equivalent to translate(x, y) -> rotate(rotZ) -> scale(sx, sy), without save/restore
-      const cos = Math.cos(p.rotZ);
-      const sin = Math.sin(p.rotZ);
+      const cos = Math.cos(p.rotZ) * scale;
+      const sin = Math.sin(p.rotZ) * scale;
       const sx = Math.cos(p.rotX);
       const sy = Math.sin(p.rotY);
-      ctx.setTransform(cos * sx, sin * sx, -sin * sy, cos * sy, p.x, p.y);
+      ctx.setTransform(cos * sx, sin * sx, -sin * sy, cos * sy, p.x * scale, p.y * scale);
       const ph = p.size * p.aspectRatio;
       ctx.fillRect(-p.size / 2, -ph / 2, p.size, ph);
     }
@@ -1589,6 +1648,7 @@ Module.register("MMM-OverlayEffects", {
   },
 
   renderEmojiLayer: function (ctx, particles, w, h, step, wind) {
+    const scale = this.renderScale || 1;
     const drift = wind || 0;
     for (let i = 0; i < particles.length; i++) {
       const p = particles[i];
@@ -1617,7 +1677,7 @@ Module.register("MMM-OverlayEffects", {
       const cos = Math.cos(p.rotation);
       const sin = Math.sin(p.rotation);
       ctx.globalAlpha = p.alpha;
-      ctx.setTransform(cos, sin, -sin, cos, p.x, p.y);
+      ctx.setTransform(cos, sin, -sin, cos, p.x * scale, p.y * scale);
       ctx.drawImage(p.sprite.canvas, p.sprite.offsetX, p.sprite.offsetY);
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
